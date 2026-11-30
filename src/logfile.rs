@@ -7,7 +7,7 @@
 //! Every line is flushed immediately so a driver crash that kills the process
 //! still leaves everything up to that point on disk. The newest 30 files are kept.
 
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -28,10 +28,8 @@ fn candidates() -> Vec<PathBuf> {
     }
     #[cfg(not(windows))]
     {
-        if let Some(d) = std::env::var_os("XDG_STATE_HOME") {
-            v.push(PathBuf::from(d).join("gpu-workbench").join("logs"));
-        } else if let Some(h) = std::env::var_os("HOME") {
-            v.push(PathBuf::from(h).join(".local/state/gpu-workbench/logs"));
+        if let Some(d) = state_home(std::env::var_os("XDG_STATE_HOME"), std::env::var_os("HOME")) {
+            v.push(d.join("gpu-workbench/logs"));
         }
     }
     if let Some(dir) = std::env::current_exe()
@@ -44,17 +42,33 @@ fn candidates() -> Vec<PathBuf> {
     v
 }
 
+/// XDG base directories must be absolute; empty/relative values are ignored.
+#[cfg(not(windows))]
+fn state_home(
+    xdg: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    xdg.map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| {
+            home.map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .map(|p| p.join(".local/state"))
+        })
+}
+
 /// Opens the session log. `mode` ("gui" / "cli") goes in the file name.
 /// Safe to call more than once; only the first call does anything.
 pub fn init(mode: &str) -> Option<PathBuf> {
     let log = LOG.get_or_init(|| {
-        let stamp = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S");
+        let stamp = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S%.9f");
         for dir in candidates() {
             if fs::create_dir_all(&dir).is_err() {
                 continue;
             }
-            let path = dir.join(format!("gpu-workbench_{stamp}_{mode}.log"));
-            if let Ok(file) = File::create(&path) {
+            let pid = std::process::id();
+            let path = dir.join(format!("gpu-workbench_{stamp}_{pid}_{mode}.log"));
+            if let Ok(file) = OpenOptions::new().write(true).create_new(true).open(&path) {
                 prune(&dir);
                 return Mutex::new(Log {
                     file: Some(file),
@@ -76,6 +90,25 @@ pub fn init(mode: &str) -> Option<PathBuf> {
     ));
     install_panic_hook();
     path
+}
+
+#[cfg(all(test, not(windows)))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn xdg_state_ignores_empty_and_relative_paths() {
+        let home = Some("/home/test".into());
+        let fallback = Some(PathBuf::from("/home/test/.local/state"));
+        assert_eq!(state_home(None, home.clone()), fallback);
+        assert_eq!(state_home(Some("".into()), home.clone()), fallback);
+        assert_eq!(state_home(Some("relative".into()), home.clone()), fallback);
+        assert_eq!(
+            state_home(Some("/state".into()), home),
+            Some(PathBuf::from("/state"))
+        );
+        assert_eq!(state_home(Some("relative".into()), None), None);
+    }
 }
 
 pub fn path() -> Option<PathBuf> {

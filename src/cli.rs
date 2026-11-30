@@ -51,7 +51,7 @@ OPTIONS (numbers outside the ranges are refused):
                        (default 2048)
 
 ENV:
-    WGPU_BACKEND=vulkan|dx12   restrict backends
+    WGPU_BACKEND=vulkan,gl    restrict backends (dx12 on Windows)
 ";
 
 /// Options after parsing and range checks.
@@ -186,7 +186,9 @@ pub fn main(args: &[String]) -> i32 {
     }
     let adapters = gpu::enumerate();
     if adapters.is_empty() {
-        err!("No Vulkan/DX12 adapters found. Check GPU drivers.");
+        err!(
+            "No GPU adapters found. Check GPU drivers and WGPU_BACKEND. On Linux, install a Vulkan driver or use WGPU_BACKEND=gl with EGL/OpenGL 4.3+."
+        );
         return 1;
     }
     out!("Adapters:");

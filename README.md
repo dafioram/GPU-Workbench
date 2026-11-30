@@ -34,6 +34,25 @@ Prebuilt binaries are attached to each
 [GitHub Release](../../releases) (Windows `.zip`, Linux `.tar.gz`), and every
 push builds them as CI artifacts under the **Actions** tab.
 
+Linux releases include a separate `linux-x86_64-headless.tar.gz` with a
+CLI-only build for servers and SSH sessions. The regular Linux archive contains
+both the desktop app and CLI. Linux CI and releases use an Ubuntu 24.04 runner
+with a Debian 12 (`debian:12`) build container. The container supplies glibc
+2.36; CI checks both executables and rejects requirements newer than
+`GLIBC_2.36`. This targets Debian 12 and newer glibc-based distributions with
+the required GPU drivers and libraries. For older glibc versions, build from
+source on that distribution.
+
+After extracting a Linux archive, run `./gpu-workbench` or
+`./gpu-workbench-cli --list`. To install for your user:
+
+```sh
+mkdir -p ~/.local/bin
+install -m 755 gpu-workbench-cli ~/.local/bin/
+# Desktop archive only:
+install -m 755 gpu-workbench ~/.local/bin/
+```
+
 ## Build from source
 
 Needs Rust 1.95 or newer (`rustup update`).
@@ -50,7 +69,8 @@ windowing libraries:
 
 ```sh
 sudo apt install mesa-vulkan-drivers libegl1 libgl1-mesa-dri \
-                 libxkbcommon-x11-0 libxcursor1 libxi6 libxrandr2
+                 libxkbcommon-x11-0 libxcursor1 libxi6 libxrandr2 \
+                 libwayland-client0 libxkbcommon0
 ```
 
 (NVIDIA users: the proprietary driver provides Vulkan, OpenGL and NVML.)
@@ -64,6 +84,22 @@ cargo run --release --bin gpu-workbench-cli                   # quick suite, hea
 cargo run --release --bin gpu-workbench-cli -- --tests all --stress-secs 300
 cargo run --release --bin gpu-workbench-cli -- --help         # options, plus what each test does
 ```
+
+For a CLI-only build, omit the GUI dependencies:
+
+```sh
+cargo build --locked --release --no-default-features --bin gpu-workbench-cli
+WGPU_BACKEND=vulkan ./target/release/gpu-workbench-cli --list
+```
+
+The CLI needs a working Vulkan driver or EGL/OpenGL 4.3+ driver, but no X11 or
+Wayland desktop. Vulkan is usually the most reliable choice over SSH; OpenGL
+headless support depends on the driver's EGL implementation. The GUI runs in
+an X11 or Wayland desktop session. Run either program as your normal user;
+if GPU access is denied, check permissions on `/dev/dri/renderD*` and your
+distribution's `render`/`video` group rules, then log in again after any group
+change. Software adapters such as llvmpipe are listed explicitly as
+`CPU/software`; their results measure software rendering, not your GPU.
 
 ## Usage
 
@@ -187,6 +223,18 @@ every reading with its value or the driver's reason for not providing it.
 Some legacy drivers return 0 °C instead of "unsupported"; the app hides that
 instead of plotting a fake 0.
 
+On Linux, AMD sensors use the card's `amdgpu` hwmon node, with hwmon clock
+readings preferred and active `pp_dpm_*` clocks as a fallback. Fan percentage
+is PWM duty, not RPM. Missing attributes stay unavailable; they do not prevent
+the other sensors from working. On AMD APUs the driver may report whole-SoC
+power, including the CPU.
+
+Sensor matching preserves the full PCI address, including the domain. If a
+reported bus address cannot be matched, or several cards remain indistinguishable
+without it, telemetry is disabled with a reason in the log. This also prevents
+VRAM auto-sizing from using the wrong card's free memory; without a matching
+memory sensor it uses the documented fallback.
+
 ## Older GPUs (no Vulkan/DX12): OpenGL fallback
 
 Cards from before about 2012 (NVIDIA GTX 400/500, AMD HD 5000/6000, older
@@ -255,6 +303,10 @@ The newest 30 are kept. The GUI log panel has **Copy**, **Clear** and
 | `linking with link.exe failed` / `link: extra operand` (Windows build) | install the VS C++ build tools; build from PowerShell/cmd, not Git Bash |
 | GPU missing from `--list` | update the driver; on Linux install the Mesa packages above |
 | Window doesn't open | `WORKBENCH_RENDERER=glow`, or use `gpu-workbench-cli` |
+| No X11 or Wayland display is available (Linux) | launch the GUI from your desktop; over SSH use `gpu-workbench-cli` |
+| Headless OpenGL/EGL initialization fails (Linux) | try `WGPU_BACKEND=vulkan`; check the GPU driver's Vulkan installation |
+| Only `CPU/software` adapters appear (Linux) | check the hardware driver and `/dev/dri` access; Mesa software drivers also expose adapters |
+| Missing `GLIBC_*` version when starting a Linux download | build from source on that distribution |
 | GPU listed with `no compute` | its OpenGL is below 4.3; try a newer driver |
 | "DEVICE LOST" in the log | the driver reset the GPU; lower Matmul N or the transfer size, or try another backend |
 | No sensor charts | check the "Selected … sensors:" lines in the log for the reason |
@@ -289,7 +341,7 @@ src/logfile.rs   session log files and panic logging
 src/dxgi.rs      Windows VRAM budget / usage via DXGI
 ```
 
-`cargo test` runs the unit tests (including naga validation of every WGSL
+`cargo test --locked` runs the unit tests (including naga validation of every WGSL
 kernel, so shader typos fail without a GPU) and the CLI tests in `tests/`. CI
 (`.github/workflows/build.yml`) checks formatting, runs clippy with warnings as
 errors, runs the tests, and builds on Windows and Linux. It then runs:
@@ -299,6 +351,18 @@ errors, runs the tests, and builds on Windows and Linux. It then runs:
 - `scripts/smoke-gui.sh`: the window under Xvfb with each renderer, checking
   it stays up and logs no panic (Linux).
 - the CLI on the WARP software DX12 adapter (Windows).
+
+A separate Linux job runs `cargo test --locked --no-default-features`, clippy
+and both software backends with `DISPLAY` and `WAYLAND_DISPLAY` unset. Unit tests
+cover multi-GPU sensor matching, PCI domains, partial AMD sysfs data and XDG
+state paths without requiring physical hardware. Vulkan and OpenGL are probed
+separately, so a panic in one backend's initialization leaves the others usable.
+
+Linux tests and smoke checks execute inside Debian 12 as well as compiling
+there. Debian build tools and graphics libraries are installed before Rust;
+container jobs use Bash explicitly. Desktop and headless caches have separate
+Debian 12 keys. Release jobs check the GLIBC requirements before packaging,
+and run CLI help inside the container to check startup.
 
 Pushing a tag such as `v0.1.0` runs `release.yml`, which attaches Windows and
 Linux binaries to a GitHub Release.

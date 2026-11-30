@@ -1,38 +1,85 @@
-# Push a tag like v0.1.0 to build Windows + Linux binaries and attach them
-# to a GitHub Release:  git tag v0.1.0 && git push origin v0.1.0
+# Tag v* to publish Windows and Debian 12-compatible Linux binaries.
 name: release
-
-on:
+'on':
   push:
-    tags: ["v*"]
-
+    tags:
+    - v*
 permissions:
   contents: write
-
 jobs:
-  build:
+  linux:
+    runs-on: ubuntu-24.04
+    container:
+      image: debian:12
+    defaults:
+      run:
+        shell: bash
+    env:
+      DEBIAN_FRONTEND: noninteractive
+    timeout-minutes: 45
     strategy:
+      fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
-            archive: gpu-workbench-linux-x86_64.tar.gz
-          - os: windows-latest
-            archive: gpu-workbench-windows-x86_64.zip
-    runs-on: ${{ matrix.os }}
+        - variant: desktop
+          headless: false
+          flags: ''
+          archive: gpu-workbench-linux-x86_64.tar.gz
+        - variant: headless
+          headless: true
+          flags: --no-default-features
+          archive: gpu-workbench-linux-x86_64-headless.tar.gz
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - name: Build
-        run: cargo build --release
-      - name: Package (Linux)
-        if: runner.os == 'Linux'
-        run: tar -czf ${{ matrix.archive }} -C target/release gpu-workbench gpu-workbench-cli -C "$GITHUB_WORKSPACE" README.md
-      - name: Package (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: Compress-Archive -Path target/release/gpu-workbench.exe, target/release/gpu-workbench-cli.exe, README.md -DestinationPath ${{ matrix.archive }}
-      - uses: softprops/action-gh-release@v2
-        with:
-          files: ${{ matrix.archive }}
-          generate_release_notes: true
+    - name: Install Debian build and GPU dependencies
+      run: |
+        apt-get update
+        apt-get install -y --no-install-recommends \
+          build-essential binutils ca-certificates curl git pkg-config libssl-dev \
+          mesa-vulkan-drivers libvulkan1 libegl1 libgl1-mesa-dri \
+          libxkbcommon-x11-0 libxcursor1 libxi6 libxrandr2 \
+          libwayland-client0 libxkbcommon0 xvfb xauth
+        getconf GNU_LIBC_VERSION
+    - uses: actions/checkout@v4
+    - uses: dtolnay/rust-toolchain@stable
+    - uses: Swatinem/rust-cache@v2
+      with:
+        key: release-debian12-${{ matrix.variant }}
+    - name: Build
+      run: cargo build --locked --release ${{ matrix.flags }}
+    - name: Verify glibc compatibility
+      run: |
+        binaries=(target/release/gpu-workbench-cli)
+        if [ "${{ matrix.headless }}" = "false" ]; then
+          binaries+=(target/release/gpu-workbench)
+        fi
+        scripts/check-glibc.sh "${binaries[@]}"
+    - name: CLI startup check inside Debian 12
+      run: target/release/gpu-workbench-cli --help
+    - name: Package Linux binaries
+      run: |
+        binaries=(gpu-workbench-cli)
+        if [ "${{ matrix.headless }}" = "false" ]; then
+          binaries+=(gpu-workbench)
+        fi
+        tar -czf "${{ matrix.archive }}" -C target/release "${binaries[@]}" -C "$GITHUB_WORKSPACE" README.md LICENSE
+    - uses: softprops/action-gh-release@v2
+      with:
+        files: ${{ matrix.archive }}
+        generate_release_notes: true
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+    - uses: actions/checkout@v4
+    - uses: dtolnay/rust-toolchain@stable
+    - uses: Swatinem/rust-cache@v2
+    - name: Build
+      run: cargo build --locked --release
+    - name: Package Windows binaries
+      shell: pwsh
+      run: Compress-Archive -Path target/release/gpu-workbench.exe, target/release/gpu-workbench-cli.exe, README.md
+        -DestinationPath gpu-workbench-windows-x86_64.zip
+    - uses: softprops/action-gh-release@v2
+      with:
+        files: gpu-workbench-windows-x86_64.zip
+        generate_release_notes: true
