@@ -176,8 +176,12 @@ pub fn backends() -> wgpu::Backends {
 }
 
 pub fn instance() -> wgpu::Instance {
+    instance_for(backends())
+}
+
+fn instance_for(backends: wgpu::Backends) -> wgpu::Instance {
     let mut desc = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
-    desc.backends = backends();
+    desc.backends = backends;
     wgpu::Instance::new(desc)
 }
 
@@ -197,9 +201,7 @@ pub fn enumerate() -> Vec<AdapterSummary> {
 }
 
 fn enumerate_here() -> Vec<AdapterSummary> {
-    let instance = instance();
-    let adapters = pollster::block_on(instance.enumerate_adapters(backends()));
-    adapters
+    native_adapters()
         .into_iter()
         .enumerate()
         .map(|(index, a)| AdapterSummary {
@@ -210,6 +212,39 @@ fn enumerate_here() -> Vec<AdapterSummary> {
             downlevel: a.get_downlevel_capabilities(),
         })
         .collect()
+}
+
+/// Probe each backend separately. A broken EGL/OpenGL installation must not
+/// discard working Vulkan adapters on a headless Linux machine. Opening uses
+/// the same order, so the indices printed by --list still refer to the same
+/// backend. GL probing and device creation stay on their calling thread.
+fn native_adapters() -> Vec<wgpu::Adapter> {
+    let enabled = backends();
+    let mut adapters = Vec::new();
+    for backend in [
+        wgpu::Backends::VULKAN,
+        wgpu::Backends::DX12,
+        wgpu::Backends::METAL,
+        wgpu::Backends::GL,
+    ] {
+        if !enabled.intersects(backend) {
+            continue;
+        }
+        match std::panic::catch_unwind(|| {
+            let instance = instance_for(backend);
+            pollster::block_on(instance.enumerate_adapters(backend))
+        }) {
+            Ok(found) => adapters.extend(found),
+            Err(_) => {
+                let note = format!(
+                    "{backend:?} adapter probing failed; continuing with other backends. Check drivers or restrict WGPU_BACKEND."
+                );
+                eprintln!("{note}");
+                crate::logfile::line(&note);
+            }
+        }
+    }
+    adapters
 }
 
 pub struct Gpu {
@@ -229,8 +264,7 @@ pub fn open<L>(index: usize, log: L) -> Result<Gpu, String>
 where
     L: Fn(String) + Send + Sync + Clone + 'static,
 {
-    let instance = instance();
-    let adapter = pollster::block_on(instance.enumerate_adapters(backends()))
+    let adapter = native_adapters()
         .into_iter()
         .nth(index)
         .ok_or_else(|| format!("adapter #{index} not found"))?;

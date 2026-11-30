@@ -40,6 +40,7 @@ fn help_lists_every_test_key() {
 }
 
 #[test]
+#[cfg(feature = "gui")]
 fn gui_binary_still_answers_help() {
     let out = run_with(env!("CARGO_BIN_EXE_gpu-workbench"), &["--help"]);
     assert!(
@@ -81,4 +82,52 @@ fn zero_and_out_of_range_values_are_refused_before_any_work() {
             "{args:?}: stderr does not name {flag}: {err}"
         );
     }
+}
+
+#[cfg(all(feature = "gui", target_os = "linux"))]
+#[test]
+fn gui_without_display_explains_headless_mode() {
+    let out = Command::new(env!("CARGO_BIN_EXE_gpu-workbench"))
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("WAYLAND_SOCKET")
+        .env("XDG_STATE_HOME", env!("CARGO_TARGET_TMPDIR"))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("gpu-workbench-cli"), "{stderr}");
+    assert!(!stderr.contains("panicked"), "{stderr}");
+}
+
+#[test]
+fn concurrent_sessions_keep_separate_logs() {
+    let state = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("sessions-{}", std::process::id()));
+    std::fs::create_dir(&state).unwrap();
+    let mut processes = Vec::new();
+    for flag in ["--bad-one", "--bad-two"] {
+        processes.push(
+            Command::new(env!("CARGO_BIN_EXE_gpu-workbench-cli"))
+                .arg(flag)
+                .env("XDG_STATE_HOME", &state)
+                .env("LOCALAPPDATA", &state)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+    }
+    for mut process in processes {
+        assert_eq!(process.wait().unwrap().code(), Some(2));
+    }
+    let logs: Vec<_> = std::fs::read_dir(state.join("gpu-workbench/logs"))
+        .unwrap()
+        .map(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap())
+        .collect();
+    assert_eq!(logs.len(), 2);
+    for flag in ["--bad-one", "--bad-two"] {
+        assert_eq!(logs.iter().filter(|log| log.contains(flag)).count(), 1);
+    }
+    std::fs::remove_dir_all(state).unwrap();
 }

@@ -7,10 +7,23 @@ description = "GPU info, benchmarks and stress tests (wgpu + egui)"
 readme = "README.md"
 license = "MIT"
 
+[features]
+default = ["gui"]
+gui = ["dep:eframe", "dep:egui_plot"]
+
+[[bin]]
+name = "gpu-workbench"
+path = "src/main.rs"
+required-features = ["gui"]
+
+[[bin]]
+name = "gpu-workbench-cli"
+path = "src/bin/gpu-workbench-cli.rs"
+
 [dependencies]
 wgpu = "30"
-eframe = { version = "0.37", features = ["glow"] }
-egui_plot = "0.38"
+eframe = { version = "0.37", features = ["glow"], optional = true }
+egui_plot = { version = "0.38", optional = true }
 nvml-wrapper = "0.13"
 nvml-wrapper-sys = "0.10"
 pollster = "1"

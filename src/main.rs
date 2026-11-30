@@ -16,6 +16,16 @@ fn main() {
         std::process::exit(cli::main(&args));
     }
     logfile::init("gui");
+    #[cfg(target_os = "linux")]
+    if !["DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET"]
+        .iter()
+        .any(|key| std::env::var_os(key).is_some_and(|value| !value.is_empty()))
+    {
+        let message = "No X11 or Wayland display is available. Run gpu-workbench-cli for headless testing, or launch gpu-workbench from a desktop session.";
+        logfile::line(message);
+        eprintln!("{message}");
+        std::process::exit(1);
+    }
     if let Err(e) = app::run() {
         logfile::line(&format!("GUI failed to start: {e}"));
         eprintln!("GUI failed to start: {e}\nTry the headless mode: gpu-workbench-cli");

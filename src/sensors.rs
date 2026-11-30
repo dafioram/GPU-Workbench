@@ -38,6 +38,7 @@ enum Backend {
     #[cfg(target_os = "linux")]
     AmdSysfs {
         dev: std::path::PathBuf,
+        hwmon: Option<std::path::PathBuf>,
     },
     None,
 }
@@ -87,20 +88,57 @@ fn nvml_memory(d: &nvml_wrapper::Device) -> Result<VramInfo, String> {
     }
 }
 
-/// Normalises PCI bus ids so "00000000:01:00.0" and "0000:01:00.0" compare equal.
-fn bus_key(id: &str) -> String {
-    let id = id.trim().to_ascii_lowercase();
-    let parts: Vec<&str> = id.split(':').collect();
-    if parts.len() >= 2 {
-        parts[parts.len() - 2..].join(":")
-    } else {
-        id
+/// Normalises the PCI domain too: NVML uses eight hex digits, sysfs four.
+/// Keep the domain so identical bus numbers in different PCI domains stay distinct.
+fn bus_key(id: &str) -> Option<(u32, u8, u8, u8)> {
+    let id = id.trim();
+    let parts: Vec<_> = id.split(':').collect();
+    let (domain, bus, slot) = match parts.as_slice() {
+        [domain, bus, slot] => (u32::from_str_radix(domain, 16).ok()?, *bus, *slot),
+        [bus, slot] => (0, *bus, *slot),
+        _ => return None,
+    };
+    let (device, function) = slot.split_once('.')?;
+    let device = u8::from_str_radix(device, 16).ok()?;
+    let function = u8::from_str_radix(function, 16).ok()?;
+    if device > 31 || function > 7 {
+        return None;
     }
+    Some((domain, u8::from_str_radix(bus, 16).ok()?, device, function))
+}
+
+/// Without a bus ID, only an unambiguous name or a sole NVML device is safe.
+fn nvml_index(info: &wgpu::AdapterInfo, devices: &[(u32, String, String)]) -> Result<u32, String> {
+    if !info.device_pci_bus_id.is_empty() {
+        let bus = bus_key(&info.device_pci_bus_id)
+            .ok_or_else(|| "invalid adapter PCI bus ID".to_string())?;
+        return devices
+            .iter()
+            .find(|(_, _, id)| bus_key(id) == Some(bus))
+            .map(|(index, _, _)| *index)
+            .ok_or_else(|| format!("NVML has no device at {}", info.device_pci_bus_id));
+    }
+    let name = info.name.to_ascii_lowercase();
+    let matching: Vec<_> = devices
+        .iter()
+        .filter(|(_, n, _)| {
+            let n = n.to_ascii_lowercase();
+            !name.is_empty() && !n.is_empty() && (name.contains(&n) || n.contains(&name))
+        })
+        .collect();
+    if matching.len() == 1 {
+        return Ok(matching[0].0);
+    }
+    if devices.len() == 1 {
+        return Ok(devices[0].0);
+    }
+    Err("NVML device cannot be matched unambiguously to this adapter".into())
 }
 
 impl Sensor {
     /// Finds the sensor matching a wgpu adapter: by PCI bus id when wgpu reports
-    /// one, otherwise by name, otherwise the first device of that vendor.
+    /// one, otherwise by unambiguous name/device ID or a sole device. Ambiguous
+    /// matches disable telemetry instead of showing another card's readings.
     pub fn for_adapter(info: &wgpu::AdapterInfo) -> Sensor {
         let mut note = None;
         if crate::gpu::is_nvidia(info) {
@@ -110,10 +148,17 @@ impl Sensor {
             }
         }
         #[cfg(target_os = "linux")]
-        if crate::gpu::is_amd(info)
-            && let Some(s) = Self::try_amd_sysfs(info)
-        {
-            return s;
+        if crate::gpu::is_amd(info) {
+            match amd_sysfs_device(std::path::Path::new("/sys/class/drm"), info) {
+                Ok(dev) => {
+                    let hwmon = hwmon_dir(&dev);
+                    return Sensor {
+                        backend: Backend::AmdSysfs { dev, hwmon },
+                        note: None,
+                    };
+                }
+                Err(e) => note = Some(e),
+            }
         }
         Sensor {
             backend: Backend::None,
@@ -126,68 +171,19 @@ impl Sensor {
         let count = nvml
             .device_count()
             .map_err(|e| format!("NVML device count failed: {e}"))?;
-        let want_bus = bus_key(&info.device_pci_bus_id);
-        let mut by_name = None;
-        let mut first = None;
+        let mut devices = Vec::new();
         for i in 0..count {
-            let Ok(d) = nvml.device_by_index(i) else {
-                continue;
-            };
-            first.get_or_insert(i);
-            if !info.device_pci_bus_id.is_empty()
-                && let Ok(pci) = d.pci_info()
-                && bus_key(&pci.bus_id) == want_bus
-            {
-                return Ok(Sensor {
-                    backend: Backend::Nvml { nvml, index: i },
-                    note: None,
-                });
-            }
-            if by_name.is_none()
-                && d.name()
-                    .map(|n| info.name.contains(&n) || n.contains(&info.name))
-                    .unwrap_or(false)
-            {
-                by_name = Some(i);
+            if let Ok(d) = nvml.device_by_index(i) {
+                devices.push((
+                    i,
+                    d.name().unwrap_or_default(),
+                    d.pci_info().map(|pci| pci.bus_id).unwrap_or_default(),
+                ));
             }
         }
-        let index = by_name
-            .or(first)
-            .ok_or_else(|| format!("NVML found {count} devices but none could be opened"))?;
+        let index = nvml_index(info, &devices)?;
         Ok(Sensor {
             backend: Backend::Nvml { nvml, index },
-            note: None,
-        })
-    }
-
-    #[cfg(target_os = "linux")]
-    fn try_amd_sysfs(info: &wgpu::AdapterInfo) -> Option<Sensor> {
-        let want_bus = bus_key(&info.device_pci_bus_id);
-        let mut first = None;
-        for entry in std::fs::read_dir("/sys/class/drm").ok()?.flatten() {
-            let name = entry.file_name().to_string_lossy().to_string();
-            if !name.starts_with("card") || name.contains('-') {
-                continue;
-            }
-            let dev = entry.path().join("device");
-            let vendor = std::fs::read_to_string(dev.join("vendor")).unwrap_or_default();
-            if vendor.trim() != "0x1002" || !dev.join("mem_info_vram_total").exists() {
-                continue;
-            }
-            let bus = std::fs::canonicalize(&dev)
-                .ok()
-                .and_then(|p| p.file_name().map(|f| f.to_string_lossy().to_string()))
-                .unwrap_or_default();
-            if !want_bus.is_empty() && bus_key(&bus) == want_bus {
-                return Some(Sensor {
-                    backend: Backend::AmdSysfs { dev },
-                    note: None,
-                });
-            }
-            first.get_or_insert(dev);
-        }
-        first.map(|dev| Sensor {
-            backend: Backend::AmdSysfs { dev },
             note: None,
         })
     }
@@ -236,7 +232,7 @@ impl Sensor {
                 }
             }
             #[cfg(target_os = "linux")]
-            Backend::AmdSysfs { dev } => {
+            Backend::AmdSysfs { dev, .. } => {
                 let mut extra = Vec::new();
                 if let Some(t) = read_u64(&dev.join("mem_info_vram_total")) {
                     extra.push(("VRAM".into(), crate::gpu::fmt_bytes(t)));
@@ -292,24 +288,37 @@ impl Sensor {
                 }
             }
             #[cfg(target_os = "linux")]
-            Backend::AmdSysfs { dev } => {
+            Backend::AmdSysfs { dev, hwmon } => {
                 s.vram_used = read_u64(&dev.join("mem_info_vram_used"));
                 s.vram_total = read_u64(&dev.join("mem_info_vram_total"));
                 s.util_pct = read_u64(&dev.join("gpu_busy_percent")).map(|v| v as f64);
                 s.mem_util_pct = read_u64(&dev.join("mem_busy_percent")).map(|v| v as f64);
                 s.core_mhz = read_active_clock(&dev.join("pp_dpm_sclk"));
                 s.mem_mhz = read_active_clock(&dev.join("pp_dpm_mclk"));
-                if let Some(hw) = hwmon_dir(dev) {
-                    s.temp_c = read_u64(&hw.join("temp1_input")).map(|v| v as f64 / 1000.0);
+                if let Some(hw) = hwmon {
+                    // Temperature is signed in the hwmon ABI.
+                    s.temp_c = std::fs::read_to_string(hw.join("temp1_input"))
+                        .ok()
+                        .and_then(|v| v.trim().parse::<i64>().ok())
+                        .map(|v| v as f64 / 1000.0);
+                    s.core_mhz = read_u64(&hw.join("freq1_input"))
+                        .map(|v| v as f64 / 1e6)
+                        .or(s.core_mhz);
+                    s.mem_mhz = read_u64(&hw.join("freq2_input"))
+                        .map(|v| v as f64 / 1e6)
+                        .or(s.mem_mhz);
                     s.power_w = read_u64(&hw.join("power1_average"))
                         .or_else(|| read_u64(&hw.join("power1_input")))
                         .map(|uw| uw as f64 / 1e6);
                     s.power_limit_w = read_u64(&hw.join("power1_cap")).map(|uw| uw as f64 / 1e6);
-                    if let (Some(p), Some(m)) =
-                        (read_u64(&hw.join("pwm1")), read_u64(&hw.join("pwm1_max")))
-                        && m > 0
+                    // amdgpu uses a 0..255 PWM scale, including kernels that
+                    // don't expose the optional pwm1_max attribute.
+                    let max = read_u64(&hw.join("pwm1_max")).unwrap_or(255);
+                    if let Some(pwm) = read_u64(&hw.join("pwm1"))
+                        && max > 0
+                        && pwm <= max
                     {
-                        s.fan_pct = Some(p as f64 * 100.0 / m as f64);
+                        s.fan_pct = Some(pwm as f64 * 100.0 / max as f64);
                     }
                 }
             }
@@ -357,7 +366,27 @@ impl Sensor {
                 v
             }
             #[cfg(target_os = "linux")]
-            Backend::AmdSysfs { dev } => vec![format!("amdgpu sysfs at {}", dev.display())],
+            Backend::AmdSysfs { dev, hwmon } => {
+                let sample = self.sample(0.0);
+                vec![
+                    format!("amdgpu sysfs at {}", dev.display()),
+                    format!(
+                        "hwmon: {}",
+                        hwmon
+                            .as_ref()
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_else(|| "unavailable".into())
+                    ),
+                    format!(
+                        "temperature (C): {:?}; power (W): {:?}; fan (% PWM): {:?}",
+                        sample.temp_c, sample.power_w, sample.fan_pct
+                    ),
+                    format!(
+                        "clocks (MHz): {:?} core / {:?} memory; VRAM: {:?} used / {:?}",
+                        sample.core_mhz, sample.mem_mhz, sample.vram_used, sample.vram_total
+                    ),
+                ]
+            }
             // The reason is already on the "Selected ... sensors:" line.
             Backend::None => Vec::new(),
         }
@@ -375,13 +404,67 @@ fn read_u64(p: &std::path::Path) -> Option<u64> {
     std::fs::read_to_string(p).ok()?.trim().parse().ok()
 }
 
+/// Match only DRM card nodes (not connector/render nodes). A known PCI bus
+/// must match exactly; never size a VRAM test from another GPU's free memory.
+#[cfg(target_os = "linux")]
+fn amd_sysfs_device(
+    root: &std::path::Path,
+    info: &wgpu::AdapterInfo,
+) -> Result<std::path::PathBuf, String> {
+    let mut devices = Vec::new();
+    for entry in std::fs::read_dir(root)
+        .map_err(|e| format!("cannot read {}: {e}", root.display()))?
+        .flatten()
+    {
+        let name = entry.file_name().to_string_lossy().to_string();
+        let Some(number) = name.strip_prefix("card") else {
+            continue;
+        };
+        if number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let dev = entry.path().join("device");
+        if read_hex(&dev.join("vendor")) != Some(0x1002) {
+            continue;
+        }
+        devices.push(dev);
+    }
+    if !info.device_pci_bus_id.is_empty() {
+        let bus = bus_key(&info.device_pci_bus_id)
+            .ok_or_else(|| "invalid adapter PCI bus ID".to_string())?;
+        return devices
+            .into_iter()
+            .find(|dev| {
+                std::fs::canonicalize(dev)
+                    .ok()
+                    .and_then(|p| p.file_name().and_then(|n| n.to_str()).and_then(bus_key))
+                    == Some(bus)
+            })
+            .ok_or_else(|| format!("no AMD sysfs device at {}", info.device_pci_bus_id));
+    }
+    // Vulkan may lack the PCI bus extension; use a unique device ID then.
+    if info.device != 0 {
+        devices.retain(|dev| read_hex(&dev.join("device")) == Some(info.device));
+    }
+    if devices.len() == 1 {
+        return Ok(devices.remove(0));
+    }
+    Err("no unambiguous AMD sysfs device for this adapter (PCI bus ID unavailable)".into())
+}
+
+#[cfg(target_os = "linux")]
+fn read_hex(p: &std::path::Path) -> Option<u32> {
+    let text = std::fs::read_to_string(p).ok()?;
+    u32::from_str_radix(text.trim().trim_start_matches("0x"), 16).ok()
+}
+
 #[cfg(target_os = "linux")]
 fn hwmon_dir(dev: &std::path::Path) -> Option<std::path::PathBuf> {
     std::fs::read_dir(dev.join("hwmon"))
         .ok()?
         .flatten()
-        .next()
         .map(|e| e.path())
+        .find(|p| std::fs::read_to_string(p.join("name")).is_ok_and(|name| name.trim() == "amdgpu"))
 }
 
 /// pp_dpm_* lists levels like "1: 1800Mhz *"; the starred one is active.
@@ -481,9 +564,141 @@ mod tests {
     }
 
     #[test]
+    fn nvml_matching_rejects_wrong_or_ambiguous_cards() {
+        let devices = vec![
+            (0, "NVIDIA RTX".into(), "00000000:01:00.0".into()),
+            (1, "NVIDIA RTX".into(), "00000001:01:00.0".into()),
+        ];
+        let mut info = adapter(0x10de, "NVIDIA RTX");
+        assert!(nvml_index(&info, &devices).is_err());
+        info.device_pci_bus_id = "0001:01:00.0".into();
+        assert_eq!(nvml_index(&info, &devices), Ok(1));
+        info.device_pci_bus_id = "0000:02:00.0".into();
+        assert!(nvml_index(&info, &devices).is_err());
+        assert!(nvml_index(&info, &devices[..1]).is_err());
+        info.device_pci_bus_id.clear();
+        assert_eq!(nvml_index(&info, &devices[..1]), Ok(0));
+    }
+
+    #[cfg(target_os = "linux")]
+    mod linux {
+        use super::*;
+        use std::path::{Path, PathBuf};
+
+        struct Fixture(PathBuf);
+        impl Fixture {
+            fn new() -> Self {
+                static ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+                let path = std::env::temp_dir().join(format!(
+                    "workbench-sysfs-{}-{}",
+                    std::process::id(),
+                    ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                ));
+                std::fs::create_dir(&path).unwrap();
+                Self(path)
+            }
+            fn card(&self, card: &str, bus: &str, id: &str) -> PathBuf {
+                let device = self.0.join("pci").join(bus);
+                std::fs::create_dir_all(&device).unwrap();
+                write(&device, "vendor", "0x1002");
+                write(&device, "device", id);
+                let card = self.0.join("drm").join(card);
+                std::fs::create_dir_all(&card).unwrap();
+                std::os::unix::fs::symlink(&device, card.join("device")).unwrap();
+                device
+            }
+        }
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        fn write(dir: &Path, name: &str, text: &str) {
+            std::fs::write(dir.join(name), text).unwrap();
+        }
+
+        #[test]
+        fn sysfs_matching_preserves_domains_and_requires_unique_fallback() {
+            let fixture = Fixture::new();
+            let first = fixture.card("card0", "0000:03:00.0", "0x73df");
+            let second = fixture.card("card2", "0001:03:00.0", "0x73df");
+            let root = fixture.0.join("drm");
+            let mut info = adapter(0x1002, "AMD Radeon");
+            info.device_pci_bus_id = "00000001:03:00.0".into();
+            assert_eq!(
+                std::fs::canonicalize(amd_sysfs_device(&root, &info).unwrap()).unwrap(),
+                second
+            );
+            info.device_pci_bus_id = "0000:04:00.0".into();
+            assert!(amd_sysfs_device(&root, &info).is_err());
+            info.device_pci_bus_id.clear();
+            info.device = 0x73df;
+            assert!(amd_sysfs_device(&root, &info).is_err());
+            write(&first, "device", "0x744c");
+            assert_eq!(
+                std::fs::canonicalize(amd_sysfs_device(&root, &info).unwrap()).unwrap(),
+                second
+            );
+            info.device = 0xffff;
+            assert!(amd_sysfs_device(&root, &info).is_err());
+            // Connector nodes must never be counted as additional cards.
+            fixture.card("card2-DP-1", "0000:05:00.0", "0x73df");
+            info.device = 0x73df;
+            assert!(amd_sysfs_device(&root, &info).is_ok());
+        }
+
+        #[test]
+        fn amd_sample_handles_partial_sysfs_and_hwmon_units() {
+            let fixture = Fixture::new();
+            let dev = fixture.card("card1", "0000:03:00.0", "0x73df");
+            // No VRAM attributes: temperature sensors should still work.
+            let unrelated = dev.join("hwmon/hwmon0");
+            let hw = dev.join("hwmon/hwmon5");
+            std::fs::create_dir_all(&unrelated).unwrap();
+            std::fs::create_dir_all(&hw).unwrap();
+            write(&unrelated, "name", "other");
+            write(&unrelated, "temp1_input", "999000");
+            write(&hw, "name", "amdgpu\n");
+            write(&hw, "temp1_input", "-1000");
+            write(&hw, "power1_input", "42000000");
+            write(&hw, "power1_cap", "120000000");
+            write(&hw, "freq1_input", "1234000000");
+            write(&hw, "freq2_input", "987000000");
+            write(&hw, "pwm1", "128");
+            write(&dev, "pp_dpm_sclk", "0: 500Mhz\n1: 1500Mhz *\n");
+            let sensor = Sensor {
+                backend: Backend::AmdSysfs {
+                    hwmon: hwmon_dir(&dev),
+                    dev: dev.clone(),
+                },
+                note: None,
+            };
+            let s = sensor.sample(1.0);
+            assert_eq!(s.temp_c, Some(-1.0));
+            assert_eq!(s.power_w, Some(42.0));
+            assert_eq!(s.power_limit_w, Some(120.0));
+            assert_eq!(s.core_mhz, Some(1234.0));
+            assert_eq!(s.mem_mhz, Some(987.0));
+            assert!((s.fan_pct.unwrap() - 128.0 * 100.0 / 255.0).abs() < 0.001);
+            assert_eq!(sensor.vram_free(), None);
+            write(&hw, "freq1_input", "unavailable");
+            write(&hw, "pwm1_max", "0");
+            assert_eq!(sensor.sample(0.0).core_mhz, Some(1500.0));
+            assert_eq!(sensor.sample(0.0).fan_pct, None);
+            write(&dev, "mem_info_vram_total", "1024");
+            write(&dev, "mem_info_vram_used", "256");
+            assert_eq!(sensor.vram_free(), Some(768));
+        }
+    }
+
+    #[test]
     fn bus_ids_match_across_formats() {
         assert_eq!(bus_key("00000000:01:00.0"), bus_key("0000:01:00.0"));
-        assert_eq!(bus_key("0000:0A:00.0"), "0a:00.0");
+        assert_eq!(bus_key("0000:0A:00.0"), Some((0, 10, 0, 0)));
         assert_ne!(bus_key("0000:01:00.0"), bus_key("0000:02:00.0"));
+        assert_ne!(bus_key("0000:01:00.0"), bus_key("0001:01:00.0"));
+        assert_eq!(bus_key("01:00.0"), bus_key("0000:01:00.0"));
+        assert_eq!(bus_key(""), None);
+        assert_eq!(bus_key("garbage"), None);
     }
 }

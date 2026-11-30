@@ -1,103 +1,137 @@
+# Linux jobs run on Ubuntu 24.04 inside Debian 12 (glibc 2.36).
 name: build
-
-on:
+'on':
   push:
-    branches: ["**"]
-  pull_request:
-  workflow_dispatch:
-
+    branches:
+    - '**'
+  pull_request: null
+  workflow_dispatch: null
 permissions:
   contents: read
-
 concurrency:
   group: build-${{ github.ref }}
   cancel-in-progress: true
-
 jobs:
-  build:
+  linux:
+    runs-on: ubuntu-24.04
+    container:
+      image: debian:12
+    defaults:
+      run:
+        shell: bash
+    env:
+      DEBIAN_FRONTEND: noninteractive
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
-            artifact: gpu-workbench-linux-x86_64
-            gui: target/release/gpu-workbench
-            cli: target/release/gpu-workbench-cli
-          - os: windows-latest
-            artifact: gpu-workbench-windows-x86_64
-            gui: target/release/gpu-workbench.exe
-            cli: target/release/gpu-workbench-cli.exe
-    runs-on: ${{ matrix.os }}
+        - variant: desktop
+          headless: false
+          flags: ''
+          artifact: gpu-workbench-linux-x86_64
+          binaries: |
+            target/release/gpu-workbench
+            target/release/gpu-workbench-cli
+        - variant: headless
+          headless: true
+          flags: --no-default-features
+          artifact: gpu-workbench-linux-x86_64-headless
+          binaries: |
+            target/release/gpu-workbench-cli
+    steps:
+    - name: Install Debian build and GPU dependencies
+      run: |
+        apt-get update
+        apt-get install -y --no-install-recommends \
+          build-essential binutils ca-certificates curl git pkg-config libssl-dev \
+          mesa-vulkan-drivers libvulkan1 libegl1 libgl1-mesa-dri \
+          libxkbcommon-x11-0 libxcursor1 libxi6 libxrandr2 \
+          libwayland-client0 libxkbcommon0 xvfb xauth
+        getconf GNU_LIBC_VERSION
+    - uses: actions/checkout@v4
+    - uses: dtolnay/rust-toolchain@stable
+      with:
+        components: clippy, rustfmt
+    - uses: Swatinem/rust-cache@v2
+      with:
+        key: debian12-${{ matrix.variant }}
+    - name: Format
+      run: cargo fmt --check
+    - name: Clippy
+      run: cargo clippy --locked --release ${{ matrix.flags }} --all-targets -- -D warnings
+    - name: Unit and CLI tests
+      run: cargo test --locked --release ${{ matrix.flags }}
+    - name: Build
+      run: cargo build --locked --release ${{ matrix.flags }}
+    - name: Verify glibc compatibility
+      run: |
+        binaries=(target/release/gpu-workbench-cli)
+        if [ "${{ matrix.headless }}" = "false" ]; then
+          binaries+=(target/release/gpu-workbench)
+        fi
+        scripts/check-glibc.sh "${binaries[@]}"
+    - name: CLI smoke test without a display
+      run: scripts/smoke-cli.sh target/release/gpu-workbench-cli
+    - name: GUI smoke test under Xvfb
+      if: matrix.headless == false
+      run: xvfb-run -a scripts/smoke-gui.sh target/release/gpu-workbench
+    - uses: actions/upload-artifact@v4
+      with:
+        name: ${{ matrix.artifact }}
+        path: |
+          ${{ matrix.binaries }}
+          README.md
+          LICENSE
+  windows:
+    runs-on: windows-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy, rustfmt
-      - uses: Swatinem/rust-cache@v2
-      - name: Format
-        run: cargo fmt --check
-      - name: Clippy
-        run: cargo clippy --release --all-targets -- -D warnings
-      # Unit tests (including naga validation of every WGSL kernel) and
-      # integration tests that run the binary's command-line interface.
-      - name: Unit and CLI tests
-        run: cargo test --release
-      - name: Build
-        run: cargo build --release
-      - name: Install software GPU drivers (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y mesa-vulkan-drivers libegl1 libgl1-mesa-dri xvfb \
-            libxkbcommon-x11-0 libxcursor1 libxi6 libxrandr2
-      - name: CLI smoke test on software Vulkan and OpenGL (Linux)
-        if: runner.os == 'Linux'
-        run: scripts/smoke-cli.sh ${{ matrix.cli }}
-      - name: GUI smoke test under Xvfb (Linux)
-        if: runner.os == 'Linux'
-        run: xvfb-run -a scripts/smoke-gui.sh ${{ matrix.gui }}
-      # GitHub's Windows runners have no GPU, but DX12 exposes the WARP software
-      # rasterizer as an adapter, so the DX12 code path still runs end to end.
-      # gpu-workbench-cli is a console program, so pwsh waits for it and
-      # $LASTEXITCODE is the real exit code.
-      - name: CLI smoke test on software DX12 (WARP, Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        env:
-          WGPU_BACKEND: dx12
-        run: |
-          & .\target\release\gpu-workbench-cli.exe --list
-          if ($LASTEXITCODE -ne 0) { throw "--list failed with exit code $LASTEXITCODE" }
-          $out = & .\target\release\gpu-workbench-cli.exe --cli --tests upload,readback,copy,bandwidth,matmul32,vram --transfer-mb 64 --matmul-n 2048 --vram-mb 128 --vram-passes 1 2>&1
-          $exit = $LASTEXITCODE
-          $out | ForEach-Object { "$_" }
-          if ($exit -ne 0) { throw "CLI smoke test failed with exit code $exit" }
-          # The planner shrinks N when its probe is slow, and the smaller run still
-          # prints PASS. The gate is only meaningful at N=2048, so check for that.
-          $text = $out | Out-String
-          if ($text -match 'auto-reduced') { throw "matmul was auto-reduced from N=2048; the gate did not test N=2048" }
-          if ($text -notmatch '\[PASS\][^\r\n]*N=2048,') { throw "no PASS line for the matmul at N=2048" }
-      # Refusing bad input must also exit non-zero from PowerShell.
-      - name: Refused options exit 2 (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        # Start-Process runs the CLI and returns its real exit code. A direct call
-        # made pwsh fail on the CLI's stderr message before the check ran.
-        run: |
-          $bin = Join-Path $PWD 'target\release\gpu-workbench-cli.exe'
-          $p = Start-Process -FilePath $bin -ArgumentList '--stress-secs', '0' -Wait -PassThru -NoNewWindow
-          if ($p.ExitCode -ne 2) { throw "expected exit code 2, got $($p.ExitCode)" }
-      - name: Show session log on failure (Windows)
-        if: failure() && runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          Get-ChildItem "$env:LOCALAPPDATA\gpu-workbench\logs" -ErrorAction SilentlyContinue |
-            Sort-Object LastWriteTime | Select-Object -Last 1 | Get-Content
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ${{ matrix.artifact }}
-          path: |
-            ${{ matrix.gui }}
-            ${{ matrix.cli }}
-            README.md
+    - uses: actions/checkout@v4
+    - uses: dtolnay/rust-toolchain@stable
+      with:
+        components: clippy, rustfmt
+    - uses: Swatinem/rust-cache@v2
+    - name: Format
+      run: cargo fmt --check
+    - name: Clippy
+      run: cargo clippy --locked --release --all-targets -- -D warnings
+    - name: Unit and CLI tests
+      run: cargo test --locked --release
+    - name: Build
+      run: cargo build --locked --release
+    - name: CLI smoke test on software DX12 (WARP, Windows)
+      shell: pwsh
+      env:
+        WGPU_BACKEND: dx12
+      run: |
+        & .\target\release\gpu-workbench-cli.exe --list
+        if ($LASTEXITCODE -ne 0) { throw "--list failed with exit code $LASTEXITCODE" }
+        $out = & .\target\release\gpu-workbench-cli.exe --cli --tests upload,readback,copy,bandwidth,matmul32,vram --transfer-mb 64 --matmul-n 2048 --vram-mb 128 --vram-passes 1 2>&1
+        $exit = $LASTEXITCODE
+        $out | ForEach-Object { "$_" }
+        if ($exit -ne 0) { throw "CLI smoke test failed with exit code $exit" }
+        # The planner shrinks N when its probe is slow, and the smaller run still
+        # prints PASS. The gate is only meaningful at N=2048, so check for that.
+        $text = $out | Out-String
+        if ($text -match 'auto-reduced') { throw "matmul was auto-reduced from N=2048; the gate did not test N=2048" }
+        if ($text -notmatch '\[PASS\][^\r\n]*N=2048,') { throw "no PASS line for the matmul at N=2048" }
+    - name: Refused options exit 2 (Windows)
+      shell: pwsh
+      run: |
+        $bin = Join-Path $PWD 'target\release\gpu-workbench-cli.exe'
+        $p = Start-Process -FilePath $bin -ArgumentList '--stress-secs', '0' -Wait -PassThru -NoNewWindow
+        if ($p.ExitCode -ne 2) { throw "expected exit code 2, got $($p.ExitCode)" }
+    - name: Show session log on failure (Windows)
+      if: failure()
+      shell: pwsh
+      run: |
+        Get-ChildItem "$env:LOCALAPPDATA\gpu-workbench\logs" -ErrorAction SilentlyContinue |
+          Sort-Object LastWriteTime | Select-Object -Last 1 | Get-Content
+    - uses: actions/upload-artifact@v4
+      with:
+        name: gpu-workbench-windows-x86_64
+        path: |
+          target/release/gpu-workbench.exe
+          target/release/gpu-workbench-cli.exe
+          README.md

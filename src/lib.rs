@@ -6,6 +6,7 @@
 //! - `gpu-workbench-cli`: a console program for PowerShell, cmd and scripts. The
 //!   shell waits for it and receives its exit code.
 
+#[cfg(feature = "gui")]
 pub mod app;
 pub mod bench;
 pub mod cli;
