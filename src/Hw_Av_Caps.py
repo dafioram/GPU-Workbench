@@ -12,7 +12,9 @@ Zero third-party Python dependencies (standard library + ctypes only).
   via VA-API (libva.so.2 / libva-drm.so.2 + vaGetConfigAttributes for max
   width/height, with vainfo fallback), queries NVIDIA GPUs natively via
   NVDEC (libcuda.so.1 + libnvcuvid.so.1 / cuvidGetDecoderCaps), and adds
-  optional Vulkan Video Decode hints via vulkaninfo when available.
+  optional Vulkan Video Decode hints via vulkaninfo when available. Also
+  enumerates V4L2 mem2mem decoders (/dev/video*), which is how most ARM boards
+  (Qualcomm Iris/Venus, Raspberry Pi, Rockchip, ...) expose video decoding.
 - Optional --benchmark mode (requires `ffmpeg` in PATH): Benchmarks real-world
   hardware decode throughput (FPS & sustained Mbps) per GPU and supported
   codec using cached synthetic clips or user-supplied clips. ffmpeg startup
@@ -33,6 +35,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import errno
 import glob
 import json
 import math
@@ -155,8 +158,8 @@ class GPUVideoReport:
     device_id: str = ""
     driver: str = ""
     is_software: bool = False
-    hwaccel_type: str = ""    # "d3d11va", "vaapi", "cuda"
-    hwaccel_device: str = ""  # DXGI index, /dev/dri/renderD*, or CUDA index
+    hwaccel_type: str = ""    # "d3d11va", "vaapi", "cuda", "v4l2m2m"
+    hwaccel_device: str = ""  # DXGI index, /dev/dri/renderD*, CUDA index, or /dev/video*
     summary: Dict[str, BucketStatus] = field(default_factory=dict)
     profiles: List[ProfileEntry] = field(default_factory=list)
     notes: List[str] = field(default_factory=list)
@@ -631,6 +634,26 @@ def _read_text(path: Path) -> str:
         return ""
 
 
+# Device tree vendor prefixes (ARM boards have no PCI IDs)
+DT_VENDORS = {
+    "qcom": "Qualcomm", "rockchip": "Rockchip", "brcm": "Broadcom", "raspberrypi": "Raspberry Pi",
+    "arm": "Arm", "mediatek": "MediaTek", "amlogic": "Amlogic", "allwinner": "Allwinner",
+    "samsung": "Samsung", "fsl": "NXP", "nxp": "NXP", "nvidia": "NVIDIA", "apple": "Apple",
+    "ti": "TI", "img": "Imagination", "starfive": "StarFive",
+}
+
+
+def _describe_dt_device(dev_dir: Path) -> Tuple[str, str, str]:
+    """Return (vendor, device tree compatible string, kernel driver) for a non-PCI device."""
+    compatible = driver = ""
+    for line in _read_text(dev_dir / "uevent").splitlines():
+        if line.startswith("OF_COMPATIBLE_0="):
+            compatible = line.split("=", 1)[1].strip()
+        elif line.startswith("DRIVER="):
+            driver = line.split("=", 1)[1].strip()
+    return DT_VENDORS.get(compatible.split(",")[0], ""), compatible, driver
+
+
 def _describe_linux_drm_node(render_path: str) -> Tuple[str, str, str, str, str]:
     node_name = os.path.basename(render_path)
     dev_dir = Path("/sys/class/drm") / node_name / "device"
@@ -658,7 +681,12 @@ def _describe_linux_drm_node(render_path: str) -> Tuple[str, str, str, str, str]
             parts = out.strip().split(": ", 1)
             friendly = parts[1].strip() if len(parts) == 2 else out.strip()
 
-    if not friendly:
+    dt_vendor, compatible, _ = _describe_dt_device(dev_dir)
+    if not vendor_hex and compatible:
+        vendor = dt_vendor or "Unknown"
+        pci_id = compatible
+        friendly = f"{vendor} graphics [{render_path}]"
+    elif not friendly:
         friendly = f"{vendor} GPU ({pci_id}) [{render_path}]"
     else:
         friendly = f"{friendly} [{render_path}]"
@@ -667,6 +695,8 @@ def _describe_linux_drm_node(render_path: str) -> Tuple[str, str, str, str, str]
 
 
 def _query_vaapi_ctypes(render_path: str) -> Optional[Tuple[str, List[ProfileEntry], Dict[str, BucketStatus]]]:
+    # Errors only: failures are reported in the notes instead of libva's own chatter
+    os.environ.setdefault("LIBVA_MESSAGING_LEVEL", "1")
     try:
         libva = ctypes.CDLL("libva.so.2")
         libva_drm = ctypes.CDLL("libva-drm.so.2")
@@ -940,6 +970,248 @@ def _query_linux_nvdec() -> Dict[str, GPUVideoReport]:
     return results
 
 
+class V4L2Capability(ctypes.Structure):
+    _fields_ = [
+        ("driver", ctypes.c_char * 16),
+        ("card", ctypes.c_char * 32),
+        ("bus_info", ctypes.c_char * 32),
+        ("version", ctypes.c_uint32),
+        ("capabilities", ctypes.c_uint32),
+        ("device_caps", ctypes.c_uint32),
+        ("reserved", ctypes.c_uint32 * 3),
+    ]
+
+
+class V4L2FmtDesc(ctypes.Structure):
+    _fields_ = [
+        ("index", ctypes.c_uint32),
+        ("type", ctypes.c_uint32),
+        ("flags", ctypes.c_uint32),
+        ("description", ctypes.c_char * 32),
+        ("pixelformat", ctypes.c_uint32),
+        ("mbus_code", ctypes.c_uint32),
+        ("reserved", ctypes.c_uint32 * 3),
+    ]
+
+
+class V4L2FrmSizeEnum(ctypes.Structure):
+    # "size" is a union: discrete = (w, h), stepwise = (min_w, max_w, step_w, min_h, max_h, step_h)
+    _fields_ = [
+        ("index", ctypes.c_uint32),
+        ("pixel_format", ctypes.c_uint32),
+        ("type", ctypes.c_uint32),
+        ("size", ctypes.c_uint32 * 6),
+        ("reserved", ctypes.c_uint32 * 2),
+    ]
+
+
+class V4L2QueryCtrl(ctypes.Structure):
+    _fields_ = [
+        ("id", ctypes.c_uint32),
+        ("type", ctypes.c_uint32),
+        ("name", ctypes.c_char * 32),
+        ("minimum", ctypes.c_int32),
+        ("maximum", ctypes.c_int32),
+        ("step", ctypes.c_int32),
+        ("default_value", ctypes.c_int32),
+        ("flags", ctypes.c_uint32),
+        ("reserved", ctypes.c_uint32 * 2),
+    ]
+
+
+class V4L2QueryMenu(ctypes.Structure):
+    # The kernel marks this packed, but every field is 4-byte aligned, so the layout is the same
+    _fields_ = [
+        ("id", ctypes.c_uint32),
+        ("index", ctypes.c_uint32),
+        ("name", ctypes.c_char * 32),
+        ("reserved", ctypes.c_uint32),
+    ]
+
+
+def _v4l2_ioctl_nr(direction: int, nr: int, struct_type: Any) -> int:
+    return (direction << 30) | (ctypes.sizeof(struct_type) << 16) | (ord("V") << 8) | nr
+
+
+VIDIOC_QUERYCAP = _v4l2_ioctl_nr(2, 0, V4L2Capability)
+VIDIOC_ENUM_FMT = _v4l2_ioctl_nr(3, 2, V4L2FmtDesc)
+VIDIOC_QUERYCTRL = _v4l2_ioctl_nr(3, 36, V4L2QueryCtrl)
+VIDIOC_QUERYMENU = _v4l2_ioctl_nr(3, 37, V4L2QueryMenu)
+VIDIOC_ENUM_FRAMESIZES = _v4l2_ioctl_nr(3, 74, V4L2FrmSizeEnum)
+
+V4L2_CAP_VIDEO_M2M_MPLANE = 0x00004000
+V4L2_CAP_VIDEO_M2M = 0x00008000
+V4L2_CAP_DEVICE_CAPS = 0x80000000
+V4L2_BUF_TYPE_VIDEO_OUTPUT = 2          # for a decoder, "output" is the compressed input
+V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE = 10
+V4L2_CTRL_FLAG_DISABLED = 0x0001
+
+_V4L2_CID_CODEC = 0x00990900
+V4L2_H264_PROFILES = (_V4L2_CID_CODEC + 363, {
+    **{i: "h264" for i in (0, 1, 2, 3, 4, 12, 13, 15, 16, 17)}, 5: "h264_10", 8: "h264_10"})
+V4L2_HEVC_PROFILES = (_V4L2_CID_CODEC + 615, {0: "hevc_8", 1: "hevc_8", 2: "hevc_10"})
+V4L2_VP9_PROFILES = (_V4L2_CID_CODEC + 512, {0: "vp9_8", 1: "vp9_8", 2: "vp9_10", 3: "vp9_10"})
+
+# fourcc -> (label, stateless API?, always-present buckets, profile control for the rest)
+V4L2_CODED_FORMATS: Dict[str, Tuple[str, bool, List[str], Optional[Tuple[int, Dict[int, str]]]]] = {
+    "H264": ("H.264 / AVC", False, ["h264"], V4L2_H264_PROFILES),
+    "AVC1": ("H.264 / AVC (no start codes)", False, ["h264"], V4L2_H264_PROFILES),
+    "HEVC": ("H.265 / HEVC", False, ["hevc_8"], V4L2_HEVC_PROFILES),
+    "VP80": ("VP8", False, ["vp8"], None),
+    "VP90": ("VP9", False, ["vp9_8"], V4L2_VP9_PROFILES),
+    "AV01": ("AV1", False, ["av1_8_10"], None),
+    "MPG2": ("MPEG-2", False, ["mpeg2"], None),
+    "VC1G": ("VC-1 (Annex G)", False, ["vc1"], None),
+    "VC1L": ("VC-1 (Annex L)", False, ["vc1"], None),
+    "S264": ("H.264 / AVC", True, ["h264"], V4L2_H264_PROFILES),
+    "S265": ("H.265 / HEVC", True, ["hevc_8"], V4L2_HEVC_PROFILES),
+    "VP8F": ("VP8", True, ["vp8"], None),
+    "VP9F": ("VP9", True, ["vp9_8"], V4L2_VP9_PROFILES),
+    "AV1F": ("AV1", True, ["av1_8_10"], None),
+    "MG2S": ("MPEG-2", True, ["mpeg2"], None),
+}
+
+
+def _v4l2_max_size(ioctl: Any, fd: int, pixelformat: int) -> Tuple[int, int]:
+    best = (0, 0)
+    for index in range(256):
+        fs = V4L2FrmSizeEnum(index=index, pixel_format=pixelformat)
+        try:
+            ioctl(fd, VIDIOC_ENUM_FRAMESIZES, fs)
+        except OSError:
+            break
+        if fs.type != 1:  # continuous or stepwise: a single entry describes the range
+            return int(fs.size[1]), int(fs.size[4])
+        if fs.size[0] * fs.size[1] > best[0] * best[1]:
+            best = (int(fs.size[0]), int(fs.size[1]))
+    return best
+
+
+def _v4l2_profiles(ioctl: Any, fd: int, control_id: int) -> Optional[List[Tuple[int, str]]]:
+    """Return the driver's selectable codec profiles, or None if it doesn't expose them."""
+    ctrl = V4L2QueryCtrl(id=control_id)
+    try:
+        ioctl(fd, VIDIOC_QUERYCTRL, ctrl)
+    except OSError:
+        return None
+    if ctrl.flags & V4L2_CTRL_FLAG_DISABLED:
+        return None
+    found: List[Tuple[int, str]] = []
+    for index in range(max(0, ctrl.minimum), min(ctrl.maximum, 63) + 1):
+        menu = V4L2QueryMenu(id=control_id, index=index)
+        try:
+            ioctl(fd, VIDIOC_QUERYMENU, menu)
+        except OSError:
+            continue  # gaps in the menu are profiles the hardware lacks
+        found.append((index, menu.name.decode("utf-8", errors="replace")))
+    return found
+
+
+def _query_v4l2_decoder(node: str) -> Optional[GPUVideoReport]:
+    """Describe one /dev/video* node, or return None if it isn't a video decoder."""
+    from fcntl import ioctl
+
+    sys_dir = Path("/sys/class/video4linux") / os.path.basename(node)
+    sys_name = _read_text(sys_dir / "name")
+    vendor, compatible, kdriver = _describe_dt_device(sys_dir / "device")
+    report = GPUVideoReport(
+        name=f"{sys_name or 'V4L2 device'} [{node}]",
+        vendor=vendor or "Unknown",
+        backend="V4L2 mem2mem",
+        device_id=compatible or node,
+        driver=kdriver,
+        summary=empty_summary(),
+    )
+
+    try:
+        fd = os.open(node, os.O_RDWR | os.O_NONBLOCK)
+    except OSError as exc:
+        # Can't tell what it is without opening it, so only report likely codec devices
+        if not re.search(r"dec|codec|iris|venus|vpu|hantro|vdec", f"{sys_name} {kdriver}", re.I) \
+                or re.search(r"enc", sys_name, re.I):
+            return None
+        if exc.errno in (errno.EACCES, errno.EPERM):
+            report.notes.append(f"No permission to open {node}. Run: sudo usermod -aG video $USER, then log in again.")
+        else:
+            report.notes.append(
+                f"The driver is loaded but the decoder failed to start ({exc.strerror}). "
+                f"This is usually a kernel or firmware problem; check: sudo dmesg | grep -iE '{kdriver or 'video'}|firmware'"
+            )
+        return report
+
+    try:
+        cap = V4L2Capability()
+        try:
+            ioctl(fd, VIDIOC_QUERYCAP, cap)
+        except OSError:
+            return None
+        caps = cap.device_caps if cap.capabilities & V4L2_CAP_DEVICE_CAPS else cap.capabilities
+        if caps & V4L2_CAP_VIDEO_M2M_MPLANE:
+            buf_type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE
+        elif caps & V4L2_CAP_VIDEO_M2M:
+            buf_type = V4L2_BUF_TYPE_VIDEO_OUTPUT
+        else:
+            return None  # camera, capture card, etc.
+
+        stateful = False
+        undisclosed: List[str] = []
+        for index in range(256):
+            desc = V4L2FmtDesc(index=index, type=buf_type)
+            try:
+                ioctl(fd, VIDIOC_ENUM_FMT, desc)
+            except OSError:
+                break
+            fourcc = desc.pixelformat.to_bytes(4, "little").decode("latin-1")
+            if fourcc not in V4L2_CODED_FORMATS:
+                continue
+            label, stateless, buckets, profile_ctrl = V4L2_CODED_FORMATS[fourcc]
+            stateful = stateful or not stateless
+            max_w, max_h = _v4l2_max_size(ioctl, fd, desc.pixelformat)
+
+            names: List[str] = []
+            found = set(buckets)
+            if profile_ctrl:
+                profiles = _v4l2_profiles(ioctl, fd, profile_ctrl[0])
+                if profiles is None:
+                    undisclosed.append(label)
+                    for bucket in set(profile_ctrl[1].values()) - found:
+                        report.summary.pop(bucket, None)  # unknown, not "no"
+                else:
+                    names = [name for _, name in profiles]
+                    found |= {profile_ctrl[1][i] for i, _ in profiles if i in profile_ctrl[1]}
+            for bucket in found:
+                report.summary[bucket].update(max_w, max_h)
+            report.profiles.append(
+                ProfileEntry(name=label, raw_id=fourcc, formats=names, max_width=max_w, max_height=max_h)
+            )
+    finally:
+        os.close(fd)
+
+    if not report.profiles:
+        return None  # encoder, scaler, JPEG block, etc.
+
+    card = cap.card.decode("utf-8", errors="replace")
+    drv = cap.driver.decode("utf-8", errors="replace")
+    report.name = f"{card or sys_name} [{node}]"
+    report.driver = f"{kdriver} / {drv}" if kdriver and kdriver != drv else drv
+    if stateful:
+        report.backend = "V4L2 mem2mem (stateful)"
+        report.hwaccel_type = "v4l2m2m"
+        report.hwaccel_device = node
+    else:
+        report.backend = "V4L2 mem2mem (stateless)"
+        report.notes.append("Stateless decoder: standard ffmpeg builds can't use it, so it can't be benchmarked here.")
+    report.notes.append("Max sizes are the driver's per-side limits, not a promise of smooth playback at that size.")
+    if undisclosed:
+        report.notes.append(f"Driver doesn't list profiles for {', '.join(undisclosed)}; 10-bit support is unknown.")
+    return report
+
+
+def _query_v4l2_decoders() -> List[GPUVideoReport]:
+    nodes = sorted(glob.glob("/dev/video[0-9]*"), key=lambda n: int(re.sub(r"\D", "", n) or 0))
+    return [rep for rep in map(_query_v4l2_decoder, nodes) if rep is not None]
+
+
 def _query_vulkan_video_devices() -> Dict[str, Set[str]]:
     if not shutil.which("vulkaninfo"):
         return {}
@@ -968,6 +1240,7 @@ def query_linux_gpus() -> List[GPUVideoReport]:
     nvdec_by_pci = _query_linux_nvdec()
     matched_nvdec_keys: Set[str] = set()
     vulkan_exts = _query_vulkan_video_devices()
+    v4l2_reports = _query_v4l2_decoders()
     reports: List[GPUVideoReport] = []
 
     for node in render_nodes:
@@ -1010,6 +1283,13 @@ def query_linux_gpus() -> List[GPUVideoReport]:
                 report.notes.append(
                     "Neither NVDEC (libcuda.so.1/libnvcuvid.so.1) nor VA-API could be opened on this NVIDIA node."
                 )
+            elif not pci_slot:
+                report.notes.append(
+                    "No VA-API driver for this device, which is normal on ARM boards. "
+                    + ("Its video decoder is a separate V4L2 device, listed below." if v4l2_reports else
+                       "No V4L2 video decoder (/dev/video*) was found either, so the kernel's video "
+                       "decoder driver or its firmware may be missing.")
+                )
             else:
                 report.notes.append(
                     "Could not open VA-API on this node (ensure libva/libva-drm and the GPU's VA-API driver "
@@ -1026,14 +1306,16 @@ def query_linux_gpus() -> List[GPUVideoReport]:
         if key not in matched_nvdec_keys:
             reports.append(nv_rep)
 
+    reports.extend(v4l2_reports)
+
     if not reports:
         reports.append(
             GPUVideoReport(
-                name="No DRM or NVDEC Devices Found",
+                name="No Video Decode Devices Found",
                 vendor="N/A",
-                backend="Linux DRM / VA-API / NVDEC",
+                backend="Linux VA-API / NVDEC / V4L2",
                 summary=empty_summary(),
-                notes=["No /dev/dri/renderD* or CUDA/NVDEC devices found (headless/container or no GPU driver loaded)."],
+                notes=["No /dev/dri/renderD*, CUDA/NVDEC or V4L2 decoder devices found (headless/container or no GPU driver loaded)."],
             )
         )
 
@@ -1204,6 +1486,9 @@ CLIP_CODECS = {
     "mpeg2": {"mpeg2video"}, "vc1": {"vc1", "wmv3"},
 }
 
+# ffmpeg's V4L2 mem2mem decoders by bucket prefix (there is none for AV1)
+V4L2M2M_DECODERS = {p: f"{p}_v4l2m2m" for p in ("h264", "hevc", "vp8", "vp9", "mpeg2", "vc1")}
+
 BENCH_SHORT_FRAMES = 60       # baseline run that captures ffmpeg/driver startup cost
 BENCH_MAX_FRAMES = 200_000
 
@@ -1212,6 +1497,7 @@ def _build_hwaccel_decode_cmd(
     ffmpeg_bin: str,
     hwaccel_type: str,
     hwaccel_device: str,
+    decoder: str,
     frames: int,
 ) -> List[str]:
     """Build an ffmpeg command pinned to a specific GPU, keeping decoded frames on GPU.
@@ -1242,6 +1528,10 @@ def _build_hwaccel_decode_cmd(
             "-hwaccel_device", "dev",
             "-hwaccel_output_format", "cuda",
         ]
+    elif hwaccel_type == "v4l2m2m":
+        # A named decoder, not a hwaccel: it fails rather than falling back to the CPU.
+        # ffmpeg picks the /dev/video* node itself; _timed_decode checks which one it used.
+        cmd += ["-c:v", decoder]
     else:
         raise ValueError(f"Unsupported hwaccel_type: {hwaccel_type}")
 
@@ -1284,6 +1574,7 @@ def _timed_decode(
     ffmpeg_bin: str,
     hwaccel_type: str,
     hwaccel_device: str,
+    decoder: str,
     clip_path: Path,
     frames: int,
     timeout: int,
@@ -1297,7 +1588,7 @@ def _timed_decode(
     Looping inside the decoding process seeks, which makes ffmpeg re-create the H.264
     GPU decoder each time (slow, and fatal with GPU frames on some versions).
     """
-    cmd = _build_hwaccel_decode_cmd(ffmpeg_bin, hwaccel_type, hwaccel_device, frames)
+    cmd = _build_hwaccel_decode_cmd(ffmpeg_bin, hwaccel_type, hwaccel_device, decoder, frames)
     # Finite, so a decoder that errors on every frame ends instead of waiting forever;
     # the margin covers packets held back for reordering or not shown.
     feed_frames = frames + max(300, frames // 4)
@@ -1328,12 +1619,20 @@ def _timed_decode(
         detail = f": {reason.group(1).strip()[:90]}" if reason else ""
         return 0, elapsed, f"GPU rejected this clip, ffmpeg fell back to CPU{detail}"
     if rc != 0:
+        if hwaccel_type == "v4l2m2m" and err.startswith("timed out"):
+            return 0, elapsed, "ffmpeg hung on the V4L2 decoder; try mpv --hwdec=v4l2m2m-copy instead"
         return 0, elapsed, f"decode failed ({_pick_ffmpeg_error(err, rc)})"
 
     out_fmt = re.search(r"Video:\s*wrapped_avframe[^,]*,\s*(\w+)", err)
-    if not out_fmt:
+    if hwaccel_type == "v4l2m2m":
+        if f"({decoder})" not in err:
+            return 0, elapsed, "could not confirm that the V4L2 decoder was used"
+        used = re.search(r"Using device (/dev/\S+)", err)
+        if used and used.group(1) != hwaccel_device:
+            return 0, elapsed, f"ffmpeg used {used.group(1)} instead of {hwaccel_device}"
+    elif not out_fmt:
         return 0, elapsed, "could not confirm that decoding ran on the GPU"
-    if out_fmt.group(1) not in HWACCEL_PIX_FMTS[hwaccel_type]:
+    elif out_fmt.group(1) not in HWACCEL_PIX_FMTS[hwaccel_type]:
         return 0, elapsed, f"ffmpeg decoded on the CPU (output was {out_fmt.group(1)})"
 
     decoded = _parse_frame_count(err)
@@ -1361,13 +1660,19 @@ def _benchmark_single_decode(
     if codec not in CLIP_CODECS[bucket.split("_")[0]]:
         return None, None, dims, f"{clip_path.name} contains {codec or 'unknown'} video"
 
+    decoder = ""
+    if hwaccel_type == "v4l2m2m":
+        decoder = V4L2M2M_DECODERS.get(bucket.split("_")[0], "")
+        if not decoder:
+            return None, None, dims, "ffmpeg has no V4L2 decoder for this codec"
+
     def run(frames: int, timeout: int) -> Tuple[int, float, str]:
-        return _timed_decode(ffmpeg_bin, hwaccel_type, hwaccel_device, clip_path, frames, timeout)
+        return _timed_decode(ffmpeg_bin, hwaccel_type, hwaccel_device, decoder, clip_path, frames, timeout)
 
     # First run warms the driver and file cache; keep the faster of the two
     shorts: List[Tuple[int, float]] = []
     for _ in range(2):
-        n, t, err = run(BENCH_SHORT_FRAMES, 90)
+        n, t, err = run(BENCH_SHORT_FRAMES, 30 if decoder else 90)
         if err:
             return None, None, dims, err
         shorts.append((n, t))
@@ -1490,7 +1795,7 @@ def render_text(reports: List[GPUVideoReport], verbose: bool = False) -> str:
             for label, key in SUMMARY_BUCKETS:
                 st = rep.summary.get(key)
                 if st is None:
-                    status = "n/a  (this API can't report it)"
+                    status = "n/a  (not reported)"
                 elif st.supported:
                     details: List[str] = []
                     res = format_resolution_label(st.max_width, st.max_height)
@@ -1555,7 +1860,7 @@ def _parse_seconds(text: str) -> float:
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Report hardware AV decode (playback) capabilities, max resolutions, and optional benchmarks per GPU."
+        description="Report hardware AV decode (playback) capabilities, max resolutions, and optional benchmarks per GPU or decoder."
     )
     parser.add_argument(
         "-v", "--verbose", action="store_true", help="Show all raw decoder profiles, GUIDs, pixel formats, and resolutions."
